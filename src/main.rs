@@ -3,6 +3,7 @@ use rand_distr::{Distribution, Normal};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::error::Error;
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::ops::{Add, Div, Mul, Neg, Sub};
@@ -14,6 +15,189 @@ use std::rc::Rc;
 // - Andrej Karpathy `nanoGPT/model.py`: `wte`, `wpe`, causal self-attention, residual block, `lm_head` 구조.
 // - `trans/microgpt`: 작은 GPT 실험을 한 파일 안에서 읽고 바꾸기 쉽게 유지하는 방향성.
 
+macro_rules! llm_index_type {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        struct $name(usize);
+
+        impl $name {
+            /// 의미가 있는 LLM 도메인 숫자를 newtype으로 감싼다.
+            const fn new(value: usize) -> Self {
+                Self(value)
+            }
+        }
+    };
+}
+
+macro_rules! llm_count_type {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        struct $name(usize);
+
+        impl $name {
+            /// 의미가 있는 LLM 도메인 크기를 newtype으로 감싼다.
+            const fn new(value: usize) -> Self {
+                Self(value)
+            }
+        }
+
+        impl fmt::Display for $name {
+            /// 사용자 출력에서는 원시 숫자처럼 읽히게 표시한다.
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        }
+    };
+}
+
+llm_index_type!(TokenId, "Vocabulary 안의 token index다.");
+llm_index_type!(
+    PositionId,
+    "Position embedding을 조회하는 context position index다."
+);
+llm_count_type!(VocabSize, "Vocabulary에 들어 있는 token 개수다.");
+llm_count_type!(BlockSize, "한 번에 볼 수 있는 context window 길이다.");
+llm_count_type!(HiddenSize, "Transformer hidden state 폭이다.");
+llm_count_type!(NumHiddenLayers, "Transformer block 개수다.");
+llm_index_type!(LayerIndex, "특정 Transformer layer를 가리키는 index다.");
+llm_count_type!(NumAttentionHeads, "Multi-head attention의 head 개수다.");
+llm_index_type!(
+    AttentionHeadIndex,
+    "특정 attention head를 가리키는 index다."
+);
+llm_count_type!(HeadDim, "Attention head 하나가 담당하는 hidden 차원이다.");
+llm_count_type!(IntermediateSize, "MLP feed-forward 내부 hidden 차원이다.");
+llm_count_type!(TrainSteps, "학습 loop의 전체 step 수다.");
+llm_count_type!(SampleCount, "추론에서 생성할 sample 개수다.");
+llm_index_type!(AutogradNodeId, "Autograd 그래프 노드 identity다.");
+
+impl TokenId {
+    /// token id로 embedding row, 확률, 문자 목록 같은 vocabulary-indexed 값을 조회한다.
+    fn get<T>(self, values: &[T]) -> &T {
+        &values[self.0]
+    }
+}
+
+impl PositionId {
+    /// context position으로 position-indexed 값을 조회한다.
+    fn get<T>(self, values: &[T]) -> &T {
+        &values[self.0]
+    }
+
+    /// language modeling target처럼 바로 다음 위치를 가리킨다.
+    const fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
+impl BlockSize {
+    /// block 길이 안에서 사용할 position id들을 만든다.
+    fn positions(self) -> impl Iterator<Item = PositionId> {
+        (0..self.0).map(PositionId::new)
+    }
+
+    /// 실제 token 길이와 block limit 중 더 짧은 쪽까지만 position id를 만든다.
+    fn positions_up_to(self, token_count: usize) -> impl Iterator<Item = PositionId> {
+        (0..self.0.min(token_count)).map(PositionId::new)
+    }
+}
+
+impl NumHiddenLayers {
+    /// layer 개수만큼 layer id iterator를 만든다.
+    fn indices(self) -> impl Iterator<Item = LayerIndex> {
+        (0..self.0).map(LayerIndex::new)
+    }
+}
+
+impl NumAttentionHeads {
+    /// attention head 개수만큼 head id iterator를 만든다.
+    fn indices(self) -> impl Iterator<Item = AttentionHeadIndex> {
+        (0..self.0).map(AttentionHeadIndex::new)
+    }
+}
+
+impl AttentionHeadIndex {
+    /// 이 head가 담당하는 hidden vector slice 범위를 계산한다.
+    fn hidden_range(self, head_dim: HeadDim) -> std::ops::Range<usize> {
+        let start = self.0 * head_dim.0;
+        start..start + head_dim.0
+    }
+}
+
+impl HeadDim {
+    /// head 내부 차원을 순회한다.
+    fn indices(self) -> std::ops::Range<usize> {
+        0..self.0
+    }
+
+    /// scaled dot-product attention의 `sqrt(head_dim)` scale이다.
+    fn attention_scale(self) -> f64 {
+        (self.0 as f64).sqrt()
+    }
+}
+
+impl TrainSteps {
+    /// 학습 step 번호를 순회한다.
+    fn indices(self) -> std::ops::Range<usize> {
+        0..self.0
+    }
+
+    /// 전체 학습 길이 대비 현재 step의 진행 비율이다.
+    fn decay_fraction(self, step: usize) -> f64 {
+        step as f64 / self.0 as f64
+    }
+}
+
+impl SampleCount {
+    /// 요청된 sample 개수만큼 반복한다.
+    fn indices(self) -> std::ops::Range<usize> {
+        0..self.0
+    }
+}
+
+/// matrix row/column으로 쓸 수 있는 LLM 차원 값이다.
+trait MatrixDim {
+    /// matrix 생성 직전에만 실제 `Vec` 길이로 변환한다.
+    fn matrix_dim(self) -> usize;
+}
+
+macro_rules! impl_matrix_dim {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            impl MatrixDim for $name {
+                fn matrix_dim(self) -> usize {
+                    self.0
+                }
+            }
+        )+
+    };
+}
+
+impl_matrix_dim!(VocabSize, BlockSize, HiddenSize, IntermediateSize);
+
+/// Adam bias correction에 쓰는 optimizer step 번호다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct AdamStep(usize);
+
+impl AdamStep {
+    /// Adam step 값을 newtype으로 감싼다.
+    const fn new(value: usize) -> Self {
+        Self(value)
+    }
+
+    /// optimizer update가 한 번 끝날 때마다 step을 하나 증가시킨다.
+    const fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+
+    /// `powi`가 요구하는 `i32` 지수로 변환한다.
+    fn as_i32(self) -> i32 {
+        i32::try_from(self.0).expect("Adam step이 i32 범위를 넘었습니다")
+    }
+}
+
 // Karpathy makemore 예제처럼 한 줄에 하나의 이름이 들어 있는 문자 단위 corpus를 쓴다.
 const INPUT_PATH: &str = "input.txt";
 // README에 적은 원본 데이터셋 경로이며, 파일이 없을 때만 한 번 다운로드한다.
@@ -22,18 +206,20 @@ const NAMES_URL: &str = "https://raw.githubusercontent.com/karpathy/makemore/988
 const RNG_SEED: u64 = 42;
 
 // nanoGPT의 GPTConfig에 대응하는 최소 모델 설정이다.
-const N_LAYER: usize = 1;
+const NUM_HIDDEN_LAYERS: NumHiddenLayers = NumHiddenLayers::new(1);
 // token embedding, position embedding, attention, MLP가 공유하는 hidden width다.
-const N_EMBD: usize = 16;
+const HIDDEN_SIZE: HiddenSize = HiddenSize::new(16);
 // 한 문서에서 한 번에 학습/추론할 수 있는 최대 context 길이다.
-const BLOCK_SIZE: usize = 16;
+const BLOCK_SIZE: BlockSize = BlockSize::new(16);
 // multi-head causal self-attention의 head 개수다.
-const N_HEAD: usize = 4;
+const NUM_ATTENTION_HEADS: NumAttentionHeads = NumAttentionHeads::new(4);
 // 각 head가 담당하는 hidden 차원 수다.
-const HEAD_DIM: usize = N_EMBD / N_HEAD;
+const HEAD_DIM: HeadDim = HeadDim::new(HIDDEN_SIZE.0 / NUM_ATTENTION_HEADS.0);
+// MLP는 GPT 계열의 관례처럼 hidden size를 4배 확장한다.
+const INTERMEDIATE_SIZE: IntermediateSize = IntermediateSize::new(4 * HIDDEN_SIZE.0);
 
 // 작은 CPU 실험이 끝날 정도의 학습 step 수다.
-const NUM_STEPS: usize = 1000;
+const TRAIN_STEPS: TrainSteps = TrainSteps::new(1000);
 // Adam에 넣는 기본 learning rate이며 train 루프에서 선형 decay된다.
 const LEARNING_RATE: f64 = 0.01;
 // Adam 1차 moment 지수 감쇠율이다.
@@ -45,12 +231,35 @@ const EPS_ADAM: f64 = 1e-8;
 // 추론 sampling에서 logits를 나누어 확률 분포의 날카로움을 조절한다.
 const TEMPERATURE: f64 = 0.5;
 // 학습 후 출력할 이름 샘플 개수다.
-const NUM_SAMPLES: usize = 20;
+const SAMPLE_COUNT: SampleCount = SampleCount::new(20);
 
 // 원본 구현들의 weight matrix를 Vec<Vec<Value>>로 표현한다. row가 출력 차원이다.
 type Matrix = Vec<Vec<Value>>;
-// 토큰을 한 개씩 forward하므로 layer별 key/value history를 cache로 들고 간다.
-type KvCache = Vec<Vec<Vec<Value>>>;
+
+/// 토큰을 한 개씩 forward하므로 layer별 key/value history를 cache로 들고 간다.
+struct KvCache {
+    // 바깥 Vec은 layer, 안쪽 Vec은 시간축 token history다.
+    layers: Vec<Vec<Vec<Value>>>,
+}
+
+impl KvCache {
+    /// 모든 layer가 아직 아무 token도 보지 않은 빈 cache를 만든다.
+    fn empty(layer_count: NumHiddenLayers) -> Self {
+        Self {
+            layers: layer_count.indices().map(|_| Vec::new()).collect(),
+        }
+    }
+
+    /// 특정 layer의 cache 뒤에 새 key/value vector를 추가한다.
+    fn push(&mut self, layer_index: LayerIndex, vector: Vec<Value>) {
+        self.layers[layer_index.0].push(vector);
+    }
+
+    /// 특정 layer의 지금까지 누적된 key/value vector들을 읽는다.
+    fn layer(&self, layer_index: LayerIndex) -> &[Vec<Value>] {
+        &self.layers[layer_index.0]
+    }
+}
 
 /// micrograd의 `Value`처럼 데이터, gradient, 부모 노드를 공유 소유하는 스칼라 값이다.
 #[derive(Clone)]
@@ -113,8 +322,8 @@ impl Value {
     }
 
     /// 위상 정렬에서 같은 노드를 한 번만 방문하기 위한 포인터 기반 id다.
-    fn id(&self) -> usize {
-        Rc::as_ptr(&self.0) as usize
+    fn id(&self) -> AutogradNodeId {
+        AutogradNodeId::new(Rc::as_ptr(&self.0) as usize)
     }
 
     /// 거듭제곱 연산과 미분값 `power * x^(power - 1)`을 그래프에 기록한다.
@@ -148,7 +357,7 @@ impl Value {
     /// 현재 값을 loss로 보고 그래프를 역방향으로 순회해 모든 leaf gradient를 채운다.
     fn backward(&self) {
         /// DFS로 부모를 먼저 넣는 위상 정렬을 만든다.
-        fn build_topo(value: &Value, visited: &mut HashSet<usize>, topo: &mut Vec<Value>) {
+        fn build_topo(value: &Value, visited: &mut HashSet<AutogradNodeId>, topo: &mut Vec<Value>) {
             if visited.insert(value.id()) {
                 // 부모 목록은 RefCell borrow를 짧게 끝내기 위해 clone해서 순회한다.
                 let children = value.0.borrow().children.clone();
@@ -324,7 +533,7 @@ struct Tokenizer {
     // corpus에 등장한 실제 문자 목록이다. 정렬해서 token id가 재현 가능하게 만든다.
     chars: Vec<char>,
     // 문서의 시작과 끝을 모두 표시하는 sentinel token id다.
-    bos: usize,
+    bos: TokenId,
 }
 
 impl Tokenizer {
@@ -335,52 +544,54 @@ impl Tokenizer {
         chars.sort_unstable();
         chars.dedup();
         // 실제 문자 다음 id를 BOS/EOS 겸용 sentinel로 예약한다.
-        let bos = chars.len();
+        let bos = TokenId::new(chars.len());
         Self { chars, bos }
     }
 
     /// BOS/EOS 겸용 sentinel token id를 반환한다.
-    fn bos(&self) -> usize {
+    fn bos(&self) -> TokenId {
         self.bos
     }
 
     /// 실제 문자 수에 sentinel 하나를 더한 vocabulary 크기다.
-    fn vocab_size(&self) -> usize {
-        self.chars.len() + 1
+    fn vocab_size(&self) -> VocabSize {
+        VocabSize::new(self.chars.len() + 1)
     }
 
     /// 한 문서를 `[BOS, 문자들..., BOS]` token sequence로 바꾼다.
-    fn encode_doc(&self, doc: &str) -> Vec<usize> {
+    fn encode_doc(&self, doc: &str) -> Vec<TokenId> {
         // 양끝 sentinel까지 고려해 미리 capacity를 잡는다.
         let mut tokens = Vec::with_capacity(doc.chars().count() + 2);
         tokens.push(self.bos);
         // 학습 corpus에서 만든 vocabulary 밖의 문자는 모델 차원과 맞지 않으므로 즉시 실패한다.
         tokens.extend(doc.chars().map(|ch| {
-            self.chars
+            let token_id = self
+                .chars
                 .iter()
                 .position(|known| *known == ch)
-                .expect("토크나이저에 없는 문자가 입력되었습니다")
+                .expect("토크나이저에 없는 문자가 입력되었습니다");
+            TokenId::new(token_id)
         }));
         tokens.push(self.bos);
         tokens
     }
 
     /// 생성된 token sequence를 사람이 읽는 문자열로 되돌린다.
-    fn decode(&self, tokens: &[usize]) -> String {
+    fn decode(&self, tokens: &[TokenId]) -> String {
         tokens.iter().map(|token| self.char_at(*token)).collect()
     }
 
     /// sentinel이 아닌 token id를 실제 문자로 변환한다.
-    fn char_at(&self, token: usize) -> char {
-        self.chars[token]
+    fn char_at(&self, token: TokenId) -> char {
+        *token.get(&self.chars)
     }
 }
 
 /// nanoGPT의 `GPT`/`Transformer` 구조를 작은 스칼라 autograd 버전으로 옮긴 모델이다.
 struct Model {
-    // token embedding: 원본의 `wte`, shape = vocab_size x N_EMBD.
+    // token embedding: 원본의 `wte`, shape = vocab_size x hidden_size.
     wte: Matrix,
-    // position embedding: 원본의 `wpe`, shape = BLOCK_SIZE x N_EMBD.
+    // position embedding: 원본의 `wpe`, shape = block_size x hidden_size.
     wpe: Matrix,
     // Transformer block 목록이다. 여기서는 최소 실험을 위해 1 layer만 쓴다.
     layers: Vec<Layer>,
@@ -390,31 +601,34 @@ struct Model {
 
 /// nanoGPT Block의 attention projection과 MLP projection weight를 담는다.
 struct Layer {
-    // query projection weight, shape = N_EMBD x N_EMBD.
+    // query projection weight, shape = hidden_size x hidden_size.
     attn_wq: Matrix,
-    // key projection weight, shape = N_EMBD x N_EMBD.
+    // key projection weight, shape = hidden_size x hidden_size.
     attn_wk: Matrix,
-    // value projection weight, shape = N_EMBD x N_EMBD.
+    // value projection weight, shape = hidden_size x hidden_size.
     attn_wv: Matrix,
     // 여러 head 출력을 다시 hidden width로 섞는 output projection이다.
     attn_wo: Matrix,
-    // MLP 첫 projection: N_EMBD -> 4 * N_EMBD.
+    // MLP 첫 projection: hidden_size -> intermediate_size.
     mlp_fc1: Matrix,
-    // MLP 둘째 projection: 4 * N_EMBD -> N_EMBD.
+    // MLP 둘째 projection: intermediate_size -> hidden_size.
     mlp_fc2: Matrix,
 }
 
 impl Model {
     /// 모든 weight matrix를 정규분포로 초기화한다.
-    fn new(vocab_size: usize, rng: &mut impl Rng) -> Self {
+    fn new(vocab_size: VocabSize, rng: &mut impl Rng) -> Self {
         Self {
             // token/position embedding은 nanoGPT의 `wte`/`wpe`와 같은 역할이다.
-            wte: matrix(vocab_size, N_EMBD, 0.08, rng),
-            wpe: matrix(BLOCK_SIZE, N_EMBD, 0.08, rng),
+            wte: matrix(vocab_size, HIDDEN_SIZE, 0.08, rng),
+            wpe: matrix(BLOCK_SIZE, HIDDEN_SIZE, 0.08, rng),
             // 각 transformer layer는 attention과 MLP weight를 가진다.
-            layers: (0..N_LAYER).map(|_| Layer::new(rng)).collect(),
+            layers: NUM_HIDDEN_LAYERS
+                .indices()
+                .map(|_| Layer::new(rng))
+                .collect(),
             // 이 구현은 weight tying 없이 별도 lm_head를 둔다.
-            lm_head: matrix(vocab_size, N_EMBD, 0.08, rng),
+            lm_head: matrix(vocab_size, HIDDEN_SIZE, 0.08, rng),
         }
     }
 
@@ -440,14 +654,14 @@ impl Model {
     /// 한 token 위치를 causal GPT 방식으로 forward해서 다음 token logits를 만든다.
     fn gpt(
         &self,
-        token_id: usize,
-        pos_id: usize,
+        token_id: TokenId,
+        pos_id: PositionId,
         keys: &mut KvCache,
         values: &mut KvCache,
     ) -> Vec<Value> {
         // 원본 GPT처럼 token embedding과 position embedding을 더해 hidden state를 만든다.
-        let tok_emb = &self.wte[token_id];
-        let pos_emb = &self.wpe[pos_id];
+        let tok_emb = token_id.get(&self.wte);
+        let pos_emb = pos_id.get(&self.wpe);
         let mut x: Vec<Value> = tok_emb
             .iter()
             .zip(pos_emb)
@@ -457,6 +671,7 @@ impl Model {
         x = rmsnorm(&x);
 
         for (layer_index, layer) in self.layers.iter().enumerate() {
+            let layer_index = LayerIndex::new(layer_index);
             // attention sublayer의 residual 연결을 위해 입력을 보존한다.
             let x_residual = x.clone();
             x = rmsnorm(&x);
@@ -465,30 +680,32 @@ impl Model {
             let k = linear(&x, &layer.attn_wk);
             let v = linear(&x, &layer.attn_wv);
             // 한 token씩 forward하므로 과거 key/value를 cache에 누적하면 causal mask가 자연스럽게 된다.
-            keys[layer_index].push(k.clone());
-            values[layer_index].push(v.clone());
+            keys.push(layer_index, k.clone());
+            values.push(layer_index, v.clone());
 
-            let mut x_attn = Vec::with_capacity(N_EMBD);
-            for head in 0..N_HEAD {
+            let mut x_attn = Vec::new();
+            for head in NUM_ATTENTION_HEADS.indices() {
                 // hidden vector를 head별 slice로 나누어 scaled dot-product attention을 계산한다.
-                let start = head * HEAD_DIM;
-                let q_head = &q[start..start + HEAD_DIM];
-                let key_heads: Vec<&[Value]> = keys[layer_index]
+                let head_range = head.hidden_range(HEAD_DIM);
+                let q_head = &q[head_range.clone()];
+                let key_heads: Vec<&[Value]> = keys
+                    .layer(layer_index)
                     .iter()
-                    .map(|key| &key[start..start + HEAD_DIM])
+                    .map(|key| &key[head_range.clone()])
                     .collect();
-                let value_heads: Vec<&[Value]> = values[layer_index]
+                let value_heads: Vec<&[Value]> = values
+                    .layer(layer_index)
                     .iter()
-                    .map(|value| &value[start..start + HEAD_DIM])
+                    .map(|value| &value[head_range.clone()])
                     .collect();
 
                 // attention score = q dot k / sqrt(head_dim). cache 길이만큼만 보므로 미래 token은 없다.
                 let attn_logits: Vec<Value> = key_heads
                     .iter()
-                    .map(|key_head| dot(q_head, key_head) / (HEAD_DIM as f64).sqrt())
+                    .map(|key_head| dot(q_head, key_head) / HEAD_DIM.attention_scale())
                     .collect();
                 let attn_weights = softmax(&attn_logits);
-                for dim in 0..HEAD_DIM {
+                for dim in HEAD_DIM.indices() {
                     // 각 head 차원별로 attention weight를 value vector에 곱해 weighted sum을 만든다.
                     let head_out = value_heads
                         .iter()
@@ -531,13 +748,13 @@ impl Layer {
     fn new(rng: &mut impl Rng) -> Self {
         Self {
             // attention은 q/k/v/out projection을 모두 명시적으로 가진다.
-            attn_wq: matrix(N_EMBD, N_EMBD, 0.08, rng),
-            attn_wk: matrix(N_EMBD, N_EMBD, 0.08, rng),
-            attn_wv: matrix(N_EMBD, N_EMBD, 0.08, rng),
-            attn_wo: matrix(N_EMBD, N_EMBD, 0.08, rng),
+            attn_wq: matrix(HIDDEN_SIZE, HIDDEN_SIZE, 0.08, rng),
+            attn_wk: matrix(HIDDEN_SIZE, HIDDEN_SIZE, 0.08, rng),
+            attn_wv: matrix(HIDDEN_SIZE, HIDDEN_SIZE, 0.08, rng),
+            attn_wo: matrix(HIDDEN_SIZE, HIDDEN_SIZE, 0.08, rng),
             // MLP는 GPT 계열의 4배 확장 후 다시 hidden width로 축소하는 구조다.
-            mlp_fc1: matrix(4 * N_EMBD, N_EMBD, 0.08, rng),
-            mlp_fc2: matrix(N_EMBD, 4 * N_EMBD, 0.08, rng),
+            mlp_fc1: matrix(INTERMEDIATE_SIZE, HIDDEN_SIZE, 0.08, rng),
+            mlp_fc2: matrix(HIDDEN_SIZE, INTERMEDIATE_SIZE, 0.08, rng),
         }
     }
 }
@@ -551,7 +768,7 @@ struct Adam {
     // 2차 moment, 즉 gradient 제곱의 지수 이동 평균이다.
     v: Vec<f64>,
     // bias correction에 쓰는 1부터 시작하는 step 번호다.
-    step: usize,
+    step: AdamStep,
 }
 
 impl Adam {
@@ -561,13 +778,13 @@ impl Adam {
             m: vec![0.0; params.len()],
             v: vec![0.0; params.len()],
             params,
-            step: 0,
+            step: AdamStep::new(0),
         }
     }
 
     /// Adam update를 한 번 수행하고 각 파라미터 gradient를 비운다.
     fn update(&mut self, lr_t: f64) {
-        self.step += 1;
+        self.step = self.step.next();
         for (index, param) in self.params.iter().enumerate() {
             // 현재 backward pass에서 누적된 gradient를 읽는다.
             let grad = param.grad();
@@ -575,8 +792,8 @@ impl Adam {
             self.m[index] = BETA1 * self.m[index] + (1.0 - BETA1) * grad;
             self.v[index] = BETA2 * self.v[index] + (1.0 - BETA2) * grad * grad;
             // 초기 step에서 moment가 0 쪽으로 치우치는 문제를 보정한다.
-            let m_hat = self.m[index] / (1.0 - BETA1.powi(self.step as i32));
-            let v_hat = self.v[index] / (1.0 - BETA2.powi(self.step as i32));
+            let m_hat = self.m[index] / (1.0 - BETA1.powi(self.step.as_i32()));
+            let v_hat = self.v[index] / (1.0 - BETA2.powi(self.step.as_i32()));
             // 파라미터를 내려가는 방향으로 갱신하고 다음 step을 위해 gradient를 초기화한다.
             param.set_data(param.data() - lr_t * m_hat / (v_hat.sqrt() + EPS_ADAM));
             param.zero_grad();
@@ -602,12 +819,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("파라미터 수: {}", params.len());
 
     // 각 문서를 순회하며 next-character prediction loss를 줄인다.
-    train(&model, &tokenizer, &docs, NUM_STEPS, true);
+    train(&model, &tokenizer, &docs, TRAIN_STEPS, true);
 
     // 학습된 분포에서 BOS부터 autoregressive하게 새 이름을 생성한다.
     println!("\n--- 추론: 새로 생성한 이름 ---");
     for (sample_index, sample) in
-        generate_samples(&model, &tokenizer, &mut rng, NUM_SAMPLES, TEMPERATURE)
+        generate_samples(&model, &tokenizer, &mut rng, SAMPLE_COUNT, TEMPERATURE)
             .into_iter()
             .enumerate()
     {
@@ -648,13 +865,13 @@ fn train(
     model: &Model,
     tokenizer: &Tokenizer,
     docs: &[String],
-    steps: usize,
+    steps: TrainSteps,
     print_progress: bool,
 ) -> f64 {
     // 모델에서 현재 파라미터 handle을 모아 optimizer state를 만든다.
     let mut adam = Adam::new(model.params());
     let mut last_loss = 0.0;
-    for step in 0..steps {
+    for step in steps.indices() {
         // mini-batch 없이 한 step에 문서 하나를 사용한다. step 번호로 순환한다.
         let tokens = tokenizer.encode_doc(&docs[step % docs.len()]);
         let loss = document_loss(model, &tokens);
@@ -663,7 +880,7 @@ fn train(
         loss.backward();
 
         // 단순한 선형 learning-rate decay를 적용한다.
-        let lr_t = LEARNING_RATE * (1.0 - step as f64 / steps as f64);
+        let lr_t = LEARNING_RATE * (1.0 - steps.decay_fraction(step));
         adam.update(lr_t);
 
         if print_progress {
@@ -681,25 +898,26 @@ fn train(
 }
 
 /// 한 문서에서 next-token negative log likelihood 평균을 계산한다.
-fn document_loss(model: &Model, tokens: &[usize]) -> Value {
+fn document_loss(model: &Model, tokens: &[TokenId]) -> Value {
     // block size를 넘는 뒷부분은 이 작은 실험에서 잘라낸다.
-    let n = BLOCK_SIZE.min(tokens.len() - 1);
+    let n = tokens.len() - 1;
     // 문서 안에서는 position이 증가할수록 과거 key/value가 누적된다.
     let mut keys = empty_kv_cache();
     let mut values = empty_kv_cache();
-    let losses: Vec<Value> = (0..n)
+    let losses: Vec<Value> = BLOCK_SIZE
+        .positions_up_to(n)
         .map(|pos_id| {
             // 현재 token으로 다음 token을 예측하는 Karpathy식 language modeling objective다.
-            let token_id = tokens[pos_id];
-            let target_id = tokens[pos_id + 1];
+            let token_id = *pos_id.get(tokens);
+            let target_id = *pos_id.next().get(tokens);
             let logits = model.gpt(token_id, pos_id, &mut keys, &mut values);
             let probs = softmax(&logits);
             // cross entropy에서 정답 token 확률의 negative log를 취한다.
-            -probs[target_id].clone().log()
+            -target_id.get(&probs).clone().log()
         })
         .collect();
     // 문서 길이에 따라 loss scale이 달라지지 않도록 평균을 낸다.
-    sum_values(&losses) / n as f64
+    sum_values(&losses) / losses.len() as f64
 }
 
 /// 학습된 모델에서 BOS부터 autoregressive하게 문자열 샘플을 만든다.
@@ -707,17 +925,18 @@ fn generate_samples(
     model: &Model,
     tokenizer: &Tokenizer,
     rng: &mut impl Rng,
-    count: usize,
+    count: SampleCount,
     temperature: f64,
 ) -> Vec<String> {
-    (0..count)
+    count
+        .indices()
         .map(|_| {
             // 샘플 하나마다 빈 KV cache와 BOS token에서 시작한다.
             let mut keys = empty_kv_cache();
             let mut values = empty_kv_cache();
             let mut token_id = tokenizer.bos();
             let mut sample = Vec::new();
-            for pos_id in 0..BLOCK_SIZE {
+            for pos_id in BLOCK_SIZE.positions() {
                 // 현재까지 생성한 prefix만 보고 다음 token 분포를 만든다.
                 let logits = model.gpt(token_id, pos_id, &mut keys, &mut values);
                 // temperature가 낮을수록 큰 logit에 확률이 더 몰린다.
@@ -741,16 +960,22 @@ fn generate_samples(
 
 /// 각 layer가 아직 아무 token도 보지 않은 상태의 key/value cache를 만든다.
 fn empty_kv_cache() -> KvCache {
-    vec![Vec::new(); N_LAYER]
+    KvCache::empty(NUM_HIDDEN_LAYERS)
 }
 
 /// 정규분포 난수로 weight matrix를 초기화한다.
-fn matrix(nout: usize, nin: usize, std: f64, rng: &mut impl Rng) -> Matrix {
+fn matrix(rows: impl MatrixDim, cols: impl MatrixDim, std: f64, rng: &mut impl Rng) -> Matrix {
     // 원본 구현의 normal init에 해당하며, 핵심 LLM 로직이 아닌 난수 분포는 crate를 쓴다.
     let normal = Normal::new(0.0, std).expect("정규분포 표준편차는 양수여야 합니다");
-    (0..nout)
+    let row_count = rows.matrix_dim();
+    let col_count = cols.matrix_dim();
+    (0..row_count)
         // row 하나가 한 출력 뉴런/채널의 weight vector다.
-        .map(|_| (0..nin).map(|_| Value::new(normal.sample(rng))).collect())
+        .map(|_| {
+            (0..col_count)
+                .map(|_| Value::new(normal.sample(rng)))
+                .collect()
+        })
         .collect()
 }
 
@@ -814,25 +1039,25 @@ fn sum_values(values: &[Value]) -> Value {
 }
 
 /// 확률 vector에서 하나의 token id를 뽑는 누적분포 sampling helper다.
-fn sample_from_probs(probs: &[Value], rng: &mut impl Rng) -> usize {
+fn sample_from_probs(probs: &[Value], rng: &mut impl Rng) -> TokenId {
     // 수치 오차로 음수가 된 확률은 sampling weight에서 0으로 clamp한다.
     let weights: Vec<f64> = probs.iter().map(|prob| prob.data().max(0.0)).collect();
     let total: f64 = weights.iter().sum();
     if total <= 0.0 {
         // 비정상 분포에서도 panic 대신 deterministic fallback을 쓴다.
-        return 0;
+        return TokenId::new(0);
     }
 
     // [0,total)에서 표를 하나 뽑고 앞에서부터 weight를 빼며 해당 bucket을 찾는다.
     let mut ticket = rng.random_range(0.0..total);
     for (index, weight) in weights.iter().enumerate() {
         if ticket <= *weight {
-            return index;
+            return TokenId::new(index);
         }
         ticket -= weight;
     }
     // 부동소수점 경계 오차로 루프에서 못 잡은 경우 마지막 token으로 닫는다.
-    weights.len() - 1
+    TokenId::new(weights.len() - 1)
 }
 
 #[cfg(test)]
@@ -852,6 +1077,55 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(RNG_SEED);
         let model = Model::new(tokenizer.vocab_size(), &mut rng);
         (tokenizer, model, rng)
+    }
+
+    #[test]
+    /// LLM 도메인 값들이 일반 `usize`가 아니라 의미 있는 newtype으로 노출되는지 검증한다.
+    fn llm_domain_newtypes_preserve_underlying_indices() {
+        // 차원 타입은 matrix helper 경계에서만 원시 길이로 변환된다.
+        assert_eq!(VocabSize::new(7).matrix_dim(), 7);
+        assert_eq!(BlockSize::new(11).matrix_dim(), 11);
+        assert_eq!(HiddenSize::new(13).matrix_dim(), 13);
+        assert_eq!(IntermediateSize::new(32).matrix_dim(), 32);
+
+        // 개수와 index 타입은 iterator/helper를 통해 의미 있는 id를 만든다.
+        assert_eq!(
+            NumHiddenLayers::new(2).indices().collect::<Vec<_>>(),
+            vec![LayerIndex::new(0), LayerIndex::new(1)]
+        );
+        assert_eq!(
+            NumAttentionHeads::new(2).indices().collect::<Vec<_>>(),
+            vec![AttentionHeadIndex::new(0), AttentionHeadIndex::new(1)]
+        );
+        assert_eq!(TrainSteps::new(100).indices().count(), 100);
+        assert_eq!(SampleCount::new(9).indices().count(), 9);
+        assert_eq!(AdamStep::new(6).as_i32(), 6);
+        assert_eq!(AutogradNodeId::new(123), AutogradNodeId::new(123));
+    }
+
+    #[test]
+    /// LLM newtype들이 호출부에서 원시 숫자로 풀리지 않고 도메인 helper로 쓰이는지 검증한다.
+    fn llm_domain_newtypes_provide_semantic_helpers() {
+        // token/position id는 직접 `usize`로 바꾸지 않고 collection 접근에 사용할 수 있어야 한다.
+        let values = vec![10, 20, 30];
+
+        assert_eq!(*TokenId::new(1).get(&values), 20);
+        assert_eq!(*PositionId::new(2).get(&values), 30);
+        assert_eq!(PositionId::new(1).next(), PositionId::new(2));
+
+        // block/head 크기는 도메인 index iterator를 만들어 forward loop에서 그대로 사용할 수 있어야 한다.
+        let positions: Vec<PositionId> = BlockSize::new(4).positions_up_to(2).collect();
+        let heads: Vec<AttentionHeadIndex> = NumAttentionHeads::new(2).indices().collect();
+
+        assert_eq!(positions, vec![PositionId::new(0), PositionId::new(1)]);
+        assert_eq!(
+            heads,
+            vec![AttentionHeadIndex::new(0), AttentionHeadIndex::new(1)]
+        );
+        assert_eq!(
+            AttentionHeadIndex::new(2).hidden_range(HeadDim::new(4)),
+            8..12
+        );
     }
 
     #[test]
@@ -941,7 +1215,15 @@ mod tests {
         let tokenizer = Tokenizer::new(&docs);
         let tokens = tokenizer.encode_doc("ab");
 
-        assert_eq!(tokens, vec![tokenizer.bos(), 0, 1, tokenizer.bos()]);
+        assert_eq!(
+            tokens,
+            vec![
+                tokenizer.bos(),
+                TokenId::new(0),
+                TokenId::new(1),
+                tokenizer.bos()
+            ]
+        );
         assert_eq!(tokenizer.decode(&tokens[1..3]), "ab");
     }
 
@@ -979,11 +1261,14 @@ mod tests {
     fn model_has_expected_parameter_count() {
         // Python 원본과 같은 차원에서 파라미터 수가 구조 계산과 일치해야 한다.
         let (tokenizer, model, _) = tiny_tokenizer_and_model();
-        let vocab = tokenizer.vocab_size();
-        let expected = vocab * N_EMBD
-            + BLOCK_SIZE * N_EMBD
-            + vocab * N_EMBD
-            + N_LAYER * (4 * N_EMBD * N_EMBD + 2 * (4 * N_EMBD * N_EMBD));
+        let vocab = tokenizer.vocab_size().matrix_dim();
+        let hidden = HIDDEN_SIZE.matrix_dim();
+        let intermediate = INTERMEDIATE_SIZE.matrix_dim();
+        let expected = vocab * hidden
+            + BLOCK_SIZE.matrix_dim() * hidden
+            + vocab * hidden
+            + NUM_HIDDEN_LAYERS.indices().count()
+                * (4 * hidden * hidden + intermediate * hidden + hidden * intermediate);
 
         assert_eq!(model.params().len(), expected);
     }
@@ -996,13 +1281,14 @@ mod tests {
         let mut keys = empty_kv_cache();
         let mut values = empty_kv_cache();
 
-        let logits = model.gpt(tokenizer.bos(), 0, &mut keys, &mut values);
+        let logits = model.gpt(tokenizer.bos(), PositionId::new(0), &mut keys, &mut values);
 
-        assert_eq!(logits.len(), tokenizer.vocab_size());
-        assert_eq!(keys[0].len(), 1);
-        assert_eq!(values[0].len(), 1);
-        assert_eq!(keys[0][0].len(), N_EMBD);
-        assert_eq!(values[0][0].len(), N_EMBD);
+        let first_layer = LayerIndex::new(0);
+        assert_eq!(logits.len(), tokenizer.vocab_size().matrix_dim());
+        assert_eq!(keys.layer(first_layer).len(), 1);
+        assert_eq!(values.layer(first_layer).len(), 1);
+        assert_eq!(keys.layer(first_layer)[0].len(), HIDDEN_SIZE.matrix_dim());
+        assert_eq!(values.layer(first_layer)[0].len(), HIDDEN_SIZE.matrix_dim());
     }
 
     #[test]
@@ -1043,7 +1329,7 @@ mod tests {
         let (tokenizer, model, _) = tiny_tokenizer_and_model();
         let first_param = model.params()[0].data();
 
-        let loss = train(&model, &tokenizer, &docs, 1, false);
+        let loss = train(&model, &tokenizer, &docs, TrainSteps::new(1), false);
 
         assert!(loss.is_finite());
         assert_ne!(model.params()[0].data(), first_param);
@@ -1056,7 +1342,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(RNG_SEED);
         let probs = vec![Value::new(0.0), Value::new(0.0)];
 
-        assert_eq!(sample_from_probs(&probs, &mut rng), 0);
+        assert_eq!(sample_from_probs(&probs, &mut rng), TokenId::new(0));
     }
 
     #[test]
@@ -1067,7 +1353,7 @@ mod tests {
         let probs = vec![Value::new(0.0), Value::new(1.0), Value::new(0.0)];
 
         for _ in 0..16 {
-            assert_eq!(sample_from_probs(&probs, &mut rng), 1);
+            assert_eq!(sample_from_probs(&probs, &mut rng), TokenId::new(1));
         }
     }
 
@@ -1077,9 +1363,19 @@ mod tests {
         // 추론 루프는 요청한 개수만큼 문자열 샘플을 반환해야 한다.
         let (tokenizer, model, mut rng) = tiny_tokenizer_and_model();
 
-        let samples = generate_samples(&model, &tokenizer, &mut rng, 3, TEMPERATURE);
+        let samples = generate_samples(
+            &model,
+            &tokenizer,
+            &mut rng,
+            SampleCount::new(3),
+            TEMPERATURE,
+        );
 
         assert_eq!(samples.len(), 3);
-        assert!(samples.iter().all(|sample| sample.len() <= BLOCK_SIZE));
+        assert!(
+            samples
+                .iter()
+                .all(|sample| sample.len() <= BLOCK_SIZE.positions().count())
+        );
     }
 }
