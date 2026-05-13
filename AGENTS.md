@@ -7,4 +7,4 @@
 - 테스트는 핵심 수학, 토크나이저, 모델 shape, 학습 업데이트, 추론 보조 동작을 꼼꼼하게 검증한다.
 - 테스트에는 무엇을 보장하는지 설명하는 한글 주석을 반드시 단다.
 - 새 기능을 마치기 전 `cargo clippy --all-targets --all-features -- -D warnings` 기준으로 warning이 없어야 한다.
-- 새 기능을 마치기 전 `cargo llvm-cov --fail-under-lines 90` 기준으로 line coverage 90% 이상을 유지한다.
+- 새 기능을 마치기 전 `cargo llvm-cov --fail-under-lines 95` 기준으로 line coverage 95% 이상을 유지한다.

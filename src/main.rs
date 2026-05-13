@@ -177,6 +177,26 @@ macro_rules! impl_matrix_dim {
 
 impl_matrix_dim!(VocabSize, BlockSize, HiddenSize, IntermediateSize);
 
+/// weight matrix row를 고를 수 있는 LLM 도메인 index다.
+trait MatrixRowIndex {
+    /// row 접근 직전에만 실제 `Vec` index로 변환한다.
+    fn row_index(self) -> usize;
+}
+
+macro_rules! impl_matrix_row_index {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            impl MatrixRowIndex for $name {
+                fn row_index(self) -> usize {
+                    self.0
+                }
+            }
+        )+
+    };
+}
+
+impl_matrix_row_index!(TokenId, PositionId);
+
 /// Adam bias correction에 쓰는 optimizer step 번호다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct AdamStep(usize);
@@ -233,8 +253,52 @@ const TEMPERATURE: f64 = 0.5;
 // 학습 후 출력할 이름 샘플 개수다.
 const SAMPLE_COUNT: SampleCount = SampleCount::new(20);
 
-// 원본 구현들의 weight matrix를 Vec<Vec<Value>>로 표현한다. row가 출력 차원이다.
-type Matrix = Vec<Vec<Value>>;
+/// 원본 구현들의 weight matrix다. row가 출력 차원이며 각 원소는 학습 가능한 `Value`다.
+struct WeightMatrix {
+    // row-major weight storage다. 내부 표현은 행렬 API 뒤로 숨긴다.
+    rows: Vec<Vec<Value>>,
+}
+
+impl WeightMatrix {
+    /// 테스트와 작은 fixture에서 명시적인 row-major weight matrix를 만든다.
+    fn from_rows(rows: Vec<Vec<Value>>) -> Self {
+        Self { rows }
+    }
+
+    /// 정규분포 난수로 weight matrix를 초기화한다.
+    fn normal(rows: impl MatrixDim, cols: impl MatrixDim, std: f64, rng: &mut impl Rng) -> Self {
+        // 원본 구현의 normal init에 해당하며, 핵심 LLM 로직이 아닌 난수 분포는 crate를 쓴다.
+        let normal = Normal::new(0.0, std).expect("정규분포 표준편차는 양수여야 합니다");
+        let row_count = rows.matrix_dim();
+        let col_count = cols.matrix_dim();
+        Self::from_rows(
+            (0..row_count)
+                // row 하나가 한 출력 뉴런/채널의 weight vector다.
+                .map(|_| {
+                    (0..col_count)
+                        .map(|_| Value::new(normal.sample(rng)))
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+
+    /// token embedding이나 position embedding처럼 domain index로 row를 조회한다.
+    fn row(&self, index: impl MatrixRowIndex) -> &[Value] {
+        &self.rows[index.row_index()]
+    }
+
+    /// row-major weight matrix와 입력 vector의 선형 변환 `w @ x`를 계산한다.
+    fn linear(&self, x: &[Value]) -> Vec<Value> {
+        // bias 없는 Linear layer이며 원본 nanoGPT의 projection weight에 대응한다.
+        self.rows.iter().map(|row| dot(row, x)).collect()
+    }
+
+    /// optimizer가 다룰 수 있도록 matrix 안의 `Value` handle을 평탄화해 덧붙인다.
+    fn extend_params(&self, params: &mut Vec<Value>) {
+        params.extend(self.rows.iter().flat_map(|row| row.iter().cloned()));
+    }
+}
 
 /// 토큰을 한 개씩 forward하므로 layer별 key/value history를 cache로 들고 간다.
 struct KvCache {
@@ -590,29 +654,29 @@ impl Tokenizer {
 /// nanoGPT의 `GPT`/`Transformer` 구조를 작은 스칼라 autograd 버전으로 옮긴 모델이다.
 struct Model {
     // token embedding: 원본의 `wte`, shape = vocab_size x hidden_size.
-    wte: Matrix,
+    wte: WeightMatrix,
     // position embedding: 원본의 `wpe`, shape = block_size x hidden_size.
-    wpe: Matrix,
+    wpe: WeightMatrix,
     // Transformer block 목록이다. 여기서는 최소 실험을 위해 1 layer만 쓴다.
     layers: Vec<Layer>,
     // hidden state를 vocab logits로 투영하는 language model head다.
-    lm_head: Matrix,
+    lm_head: WeightMatrix,
 }
 
 /// nanoGPT Block의 attention projection과 MLP projection weight를 담는다.
 struct Layer {
     // query projection weight, shape = hidden_size x hidden_size.
-    attn_wq: Matrix,
+    attn_wq: WeightMatrix,
     // key projection weight, shape = hidden_size x hidden_size.
-    attn_wk: Matrix,
+    attn_wk: WeightMatrix,
     // value projection weight, shape = hidden_size x hidden_size.
-    attn_wv: Matrix,
+    attn_wv: WeightMatrix,
     // 여러 head 출력을 다시 hidden width로 섞는 output projection이다.
-    attn_wo: Matrix,
+    attn_wo: WeightMatrix,
     // MLP 첫 projection: hidden_size -> intermediate_size.
-    mlp_fc1: Matrix,
+    mlp_fc1: WeightMatrix,
     // MLP 둘째 projection: intermediate_size -> hidden_size.
-    mlp_fc2: Matrix,
+    mlp_fc2: WeightMatrix,
 }
 
 impl Model {
@@ -620,15 +684,15 @@ impl Model {
     fn new(vocab_size: VocabSize, rng: &mut impl Rng) -> Self {
         Self {
             // token/position embedding은 nanoGPT의 `wte`/`wpe`와 같은 역할이다.
-            wte: matrix(vocab_size, HIDDEN_SIZE, 0.08, rng),
-            wpe: matrix(BLOCK_SIZE, HIDDEN_SIZE, 0.08, rng),
+            wte: WeightMatrix::normal(vocab_size, HIDDEN_SIZE, 0.08, rng),
+            wpe: WeightMatrix::normal(BLOCK_SIZE, HIDDEN_SIZE, 0.08, rng),
             // 각 transformer layer는 attention과 MLP weight를 가진다.
             layers: NUM_HIDDEN_LAYERS
                 .indices()
                 .map(|_| Layer::new(rng))
                 .collect(),
             // 이 구현은 weight tying 없이 별도 lm_head를 둔다.
-            lm_head: matrix(vocab_size, HIDDEN_SIZE, 0.08, rng),
+            lm_head: WeightMatrix::normal(vocab_size, HIDDEN_SIZE, 0.08, rng),
         }
     }
 
@@ -636,18 +700,18 @@ impl Model {
     fn params(&self) -> Vec<Value> {
         let mut params = Vec::new();
         // embedding과 head도 학습 대상이므로 빠짐없이 추가한다.
-        extend_params(&mut params, &self.wte);
-        extend_params(&mut params, &self.wpe);
+        self.wte.extend_params(&mut params);
+        self.wpe.extend_params(&mut params);
         for layer in &self.layers {
             // attention projection 4개와 MLP projection 2개가 한 block의 학습 파라미터다.
-            extend_params(&mut params, &layer.attn_wq);
-            extend_params(&mut params, &layer.attn_wk);
-            extend_params(&mut params, &layer.attn_wv);
-            extend_params(&mut params, &layer.attn_wo);
-            extend_params(&mut params, &layer.mlp_fc1);
-            extend_params(&mut params, &layer.mlp_fc2);
+            layer.attn_wq.extend_params(&mut params);
+            layer.attn_wk.extend_params(&mut params);
+            layer.attn_wv.extend_params(&mut params);
+            layer.attn_wo.extend_params(&mut params);
+            layer.mlp_fc1.extend_params(&mut params);
+            layer.mlp_fc2.extend_params(&mut params);
         }
-        extend_params(&mut params, &self.lm_head);
+        self.lm_head.extend_params(&mut params);
         params
     }
 
@@ -660,8 +724,8 @@ impl Model {
         values: &mut KvCache,
     ) -> Vec<Value> {
         // 원본 GPT처럼 token embedding과 position embedding을 더해 hidden state를 만든다.
-        let tok_emb = token_id.get(&self.wte);
-        let pos_emb = pos_id.get(&self.wpe);
+        let tok_emb = self.wte.row(token_id);
+        let pos_emb = self.wpe.row(pos_id);
         let mut x: Vec<Value> = tok_emb
             .iter()
             .zip(pos_emb)
@@ -676,9 +740,9 @@ impl Model {
             let x_residual = x.clone();
             x = rmsnorm(&x);
             // nanoGPT의 `c_attn`을 세 개의 독립 projection으로 풀어 쓴 형태다.
-            let q = linear(&x, &layer.attn_wq);
-            let k = linear(&x, &layer.attn_wk);
-            let v = linear(&x, &layer.attn_wv);
+            let q = layer.attn_wq.linear(&x);
+            let k = layer.attn_wk.linear(&x);
+            let v = layer.attn_wv.linear(&x);
             // 한 token씩 forward하므로 과거 key/value를 cache에 누적하면 causal mask가 자연스럽게 된다.
             keys.push(layer_index, k.clone());
             values.push(layer_index, v.clone());
@@ -719,7 +783,9 @@ impl Model {
             }
 
             // head들을 이어 붙인 뒤 output projection을 통과시키고 residual을 더한다.
-            x = linear(&x_attn, &layer.attn_wo)
+            x = layer
+                .attn_wo
+                .linear(&x_attn)
                 .into_iter()
                 .zip(x_residual)
                 .map(|(a, b)| a + b)
@@ -728,10 +794,12 @@ impl Model {
             // GPT block의 두 번째 sublayer: norm -> MLP -> residual.
             let x_residual = x.clone();
             x = rmsnorm(&x);
-            x = linear(&x, &layer.mlp_fc1);
+            x = layer.mlp_fc1.linear(&x);
             // 원본은 GELU 계열을 쓰지만 여기서는 스칼라 구현이 단순한 ReLU를 사용한다.
             x = x.into_iter().map(Value::relu).collect();
-            x = linear(&x, &layer.mlp_fc2)
+            x = layer
+                .mlp_fc2
+                .linear(&x)
                 .into_iter()
                 .zip(x_residual)
                 .map(|(a, b)| a + b)
@@ -739,7 +807,7 @@ impl Model {
         }
 
         // 최종 hidden state를 vocabulary logits로 투영한다.
-        linear(&x, &self.lm_head)
+        self.lm_head.linear(&x)
     }
 }
 
@@ -748,13 +816,13 @@ impl Layer {
     fn new(rng: &mut impl Rng) -> Self {
         Self {
             // attention은 q/k/v/out projection을 모두 명시적으로 가진다.
-            attn_wq: matrix(HIDDEN_SIZE, HIDDEN_SIZE, 0.08, rng),
-            attn_wk: matrix(HIDDEN_SIZE, HIDDEN_SIZE, 0.08, rng),
-            attn_wv: matrix(HIDDEN_SIZE, HIDDEN_SIZE, 0.08, rng),
-            attn_wo: matrix(HIDDEN_SIZE, HIDDEN_SIZE, 0.08, rng),
+            attn_wq: WeightMatrix::normal(HIDDEN_SIZE, HIDDEN_SIZE, 0.08, rng),
+            attn_wk: WeightMatrix::normal(HIDDEN_SIZE, HIDDEN_SIZE, 0.08, rng),
+            attn_wv: WeightMatrix::normal(HIDDEN_SIZE, HIDDEN_SIZE, 0.08, rng),
+            attn_wo: WeightMatrix::normal(HIDDEN_SIZE, HIDDEN_SIZE, 0.08, rng),
             // MLP는 GPT 계열의 4배 확장 후 다시 hidden width로 축소하는 구조다.
-            mlp_fc1: matrix(INTERMEDIATE_SIZE, HIDDEN_SIZE, 0.08, rng),
-            mlp_fc2: matrix(HIDDEN_SIZE, INTERMEDIATE_SIZE, 0.08, rng),
+            mlp_fc1: WeightMatrix::normal(INTERMEDIATE_SIZE, HIDDEN_SIZE, 0.08, rng),
+            mlp_fc2: WeightMatrix::normal(HIDDEN_SIZE, INTERMEDIATE_SIZE, 0.08, rng),
         }
     }
 }
@@ -963,33 +1031,6 @@ fn empty_kv_cache() -> KvCache {
     KvCache::empty(NUM_HIDDEN_LAYERS)
 }
 
-/// 정규분포 난수로 weight matrix를 초기화한다.
-fn matrix(rows: impl MatrixDim, cols: impl MatrixDim, std: f64, rng: &mut impl Rng) -> Matrix {
-    // 원본 구현의 normal init에 해당하며, 핵심 LLM 로직이 아닌 난수 분포는 crate를 쓴다.
-    let normal = Normal::new(0.0, std).expect("정규분포 표준편차는 양수여야 합니다");
-    let row_count = rows.matrix_dim();
-    let col_count = cols.matrix_dim();
-    (0..row_count)
-        // row 하나가 한 출력 뉴런/채널의 weight vector다.
-        .map(|_| {
-            (0..col_count)
-                .map(|_| Value::new(normal.sample(rng)))
-                .collect()
-        })
-        .collect()
-}
-
-/// optimizer가 다룰 수 있도록 matrix 안의 `Value` handle을 평탄화해 덧붙인다.
-fn extend_params(params: &mut Vec<Value>, matrix: &Matrix) {
-    params.extend(matrix.iter().flat_map(|row| row.iter().cloned()));
-}
-
-/// row-major weight matrix와 입력 vector의 선형 변환 `w @ x`를 계산한다.
-fn linear(x: &[Value], w: &Matrix) -> Vec<Value> {
-    // bias 없는 Linear layer이며 원본 nanoGPT의 projection weight에 대응한다.
-    w.iter().map(|row| dot(row, x)).collect()
-}
-
 /// 두 `Value` vector의 dot product를 autograd 그래프 위에서 계산한다.
 fn dot(a: &[Value], b: &[Value]) -> Value {
     a.iter()
@@ -1104,6 +1145,16 @@ mod tests {
     }
 
     #[test]
+    /// LLM count newtype들이 사용자 출력에서 숫자로 표시되는지 검증한다.
+    fn llm_count_newtypes_display_as_numbers() {
+        // CLI 출력에서는 count newtype이 내부 숫자처럼 읽혀야 한다.
+        assert_eq!(format!("{}", VocabSize::new(7)), "7");
+        assert_eq!(format!("{}", BlockSize::new(11)), "11");
+        assert_eq!(format!("{}", HiddenSize::new(13)), "13");
+        assert_eq!(format!("{}", TrainSteps::new(100)), "100");
+    }
+
+    #[test]
     /// LLM newtype들이 호출부에서 원시 숫자로 풀리지 않고 도메인 helper로 쓰이는지 검증한다.
     fn llm_domain_newtypes_provide_semantic_helpers() {
         // token/position id는 직접 `usize`로 바꾸지 않고 collection 접근에 사용할 수 있어야 한다.
@@ -1155,6 +1206,19 @@ mod tests {
     }
 
     #[test]
+    /// 왼쪽 scalar 상수 연산도 `Value` 그래프에 연결되는지 검증한다.
+    fn scalar_left_hand_ops_produce_value_nodes() {
+        // scalar가 왼쪽에 있어도 `Value` 결과가 만들어져 같은 autograd 경로를 타야 한다.
+        let x = Value::new(2.0);
+        let y = (3.0 + x.clone()) + (3.0 * x.clone()) + (3.0 - x.clone()) + (8.0 / x.clone());
+
+        y.backward();
+
+        assert!((y.data() - 16.0).abs() < 1e-9);
+        assert!(x.grad().is_finite());
+    }
+
+    #[test]
     /// softmax forward 결과가 확률 분포로 정규화되는지 검증한다.
     fn softmax_outputs_sum_to_one() {
         // softmax는 어떤 logits가 들어와도 확률 합을 1로 정규화해야 한다.
@@ -1191,20 +1255,41 @@ mod tests {
     }
 
     #[test]
-    /// `linear` helper가 row별 dot product를 계산하는지 검증한다.
+    /// `WeightMatrix::linear`가 row별 dot product를 계산하는지 검증한다.
     fn linear_computes_matrix_vector_product() {
         // linear는 각 row와 입력 벡터의 dot product를 반환해야 한다.
         let x = vec![Value::new(2.0), Value::new(3.0)];
-        let w = vec![
+        let w = WeightMatrix::from_rows(vec![
             vec![Value::new(1.0), Value::new(2.0)],
             vec![Value::new(-1.0), Value::new(0.5)],
-        ];
+        ]);
 
-        let y = linear(&x, &w);
+        let y = w.linear(&x);
 
         assert_eq!(y.len(), 2);
         assert!((y[0].data() - 8.0).abs() < 1e-9);
         assert!((y[1].data() + 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    /// `WeightMatrix`가 학습 파라미터 행렬의 row 접근, linear, params 수집을 맡는지 검증한다.
+    fn weight_matrix_owns_rows_linear_and_params() {
+        // 학습 가능한 행렬은 `Vec<Vec<Value>>`를 밖으로 노출하지 않고 자체 API로 사용되어야 한다.
+        let x = vec![Value::new(2.0), Value::new(3.0)];
+        let w = WeightMatrix::from_rows(vec![
+            vec![Value::new(1.0), Value::new(2.0)],
+            vec![Value::new(-1.0), Value::new(0.5)],
+        ]);
+        let mut params = Vec::new();
+
+        let y = w.linear(&x);
+        w.extend_params(&mut params);
+
+        assert_eq!(w.row(TokenId::new(1)).len(), 2);
+        assert_eq!(y.len(), 2);
+        assert!((y[0].data() - 8.0).abs() < 1e-9);
+        assert!((y[1].data() + 0.5).abs() < 1e-9);
+        assert_eq!(params.len(), 4);
     }
 
     #[test]
@@ -1333,6 +1418,18 @@ mod tests {
 
         assert!(loss.is_finite());
         assert_ne!(model.params()[0].data(), first_param);
+    }
+
+    #[test]
+    /// 학습 진행 출력 경로가 한 step 학습과 함께 동작하는지 검증한다.
+    fn one_training_step_can_print_progress() {
+        // CLI entrypoint가 쓰는 진행 출력 경로도 같은 학습 루프에서 유한한 loss를 반환해야 한다.
+        let docs = tiny_docs();
+        let (tokenizer, model, _) = tiny_tokenizer_and_model();
+
+        let loss = train(&model, &tokenizer, &docs, TrainSteps::new(1), true);
+
+        assert!(loss.is_finite());
     }
 
     #[test]

@@ -41,5 +41,5 @@ cargo run --release
 ```sh
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
-cargo llvm-cov --fail-under-lines 90
+cargo llvm-cov --fail-under-lines 95
 ```
