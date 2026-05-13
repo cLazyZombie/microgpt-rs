@@ -9,42 +9,75 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::path::Path;
 use std::rc::Rc;
 
+// 참고 원본:
+// - Andrej Karpathy `makemore.py`: 문자 단위 corpus, BOS/EOS sentinel, next-token 학습 흐름.
+// - Andrej Karpathy `nanoGPT/model.py`: `wte`, `wpe`, causal self-attention, residual block, `lm_head` 구조.
+// - `trans/microgpt`: 작은 GPT 실험을 한 파일 안에서 읽고 바꾸기 쉽게 유지하는 방향성.
+
+// Karpathy makemore 예제처럼 한 줄에 하나의 이름이 들어 있는 문자 단위 corpus를 쓴다.
 const INPUT_PATH: &str = "input.txt";
+// README에 적은 원본 데이터셋 경로이며, 파일이 없을 때만 한 번 다운로드한다.
 const NAMES_URL: &str = "https://raw.githubusercontent.com/karpathy/makemore/988aa59/names.txt";
+// 원본 실험처럼 작은 모델을 재현 가능하게 비교하기 위한 고정 seed다.
 const RNG_SEED: u64 = 42;
 
+// nanoGPT의 GPTConfig에 대응하는 최소 모델 설정이다.
 const N_LAYER: usize = 1;
+// token embedding, position embedding, attention, MLP가 공유하는 hidden width다.
 const N_EMBD: usize = 16;
+// 한 문서에서 한 번에 학습/추론할 수 있는 최대 context 길이다.
 const BLOCK_SIZE: usize = 16;
+// multi-head causal self-attention의 head 개수다.
 const N_HEAD: usize = 4;
+// 각 head가 담당하는 hidden 차원 수다.
 const HEAD_DIM: usize = N_EMBD / N_HEAD;
 
+// 작은 CPU 실험이 끝날 정도의 학습 step 수다.
 const NUM_STEPS: usize = 1000;
+// Adam에 넣는 기본 learning rate이며 train 루프에서 선형 decay된다.
 const LEARNING_RATE: f64 = 0.01;
+// Adam 1차 moment 지수 감쇠율이다.
 const BETA1: f64 = 0.85;
+// Adam 2차 moment 지수 감쇠율이다.
 const BETA2: f64 = 0.99;
+// Adam 분모가 0에 가까워지는 것을 막는 작은 안정화 상수다.
 const EPS_ADAM: f64 = 1e-8;
+// 추론 sampling에서 logits를 나누어 확률 분포의 날카로움을 조절한다.
 const TEMPERATURE: f64 = 0.5;
+// 학습 후 출력할 이름 샘플 개수다.
 const NUM_SAMPLES: usize = 20;
 
+// 원본 구현들의 weight matrix를 Vec<Vec<Value>>로 표현한다. row가 출력 차원이다.
 type Matrix = Vec<Vec<Value>>;
+// 토큰을 한 개씩 forward하므로 layer별 key/value history를 cache로 들고 간다.
 type KvCache = Vec<Vec<Vec<Value>>>;
 
+/// micrograd의 `Value`처럼 데이터, gradient, 부모 노드를 공유 소유하는 스칼라 값이다.
 #[derive(Clone)]
-struct Value(Rc<RefCell<Node>>);
+struct Value(
+    // 여러 `Value` clone이 같은 autograd 노드를 가리키도록 하는 공유 내부 포인터다.
+    Rc<RefCell<Node>>,
+);
 
+/// autograd 그래프의 실제 노드다.
 struct Node {
+    // forward pass에서 계산된 스칼라 값이다.
     data: f64,
+    // backward pass에서 누적되는 d(loss)/d(data) 값이다.
     grad: f64,
+    // 이 값을 만들 때 참조한 부모 값들이다.
     children: Vec<Value>,
+    // 각 부모에 대한 local derivative다. `children`과 같은 순서로 저장된다.
     local_grads: Vec<f64>,
 }
 
 impl Value {
+    /// leaf scalar를 만든다. 파라미터나 상수처럼 부모가 없는 값에 사용한다.
     fn new(data: f64) -> Self {
         Self::with_children(data, Vec::new(), Vec::new())
     }
 
+    /// 연산 결과 scalar와 그 연산의 local gradient 정보를 한 노드로 묶는다.
     fn with_children(data: f64, children: Vec<Value>, local_grads: Vec<f64>) -> Self {
         Self(Rc::new(RefCell::new(Node {
             data,
@@ -54,30 +87,37 @@ impl Value {
         })))
     }
 
+    /// forward 값만 읽는다. autograd 그래프 구조는 건드리지 않는다.
     fn data(&self) -> f64 {
         self.0.borrow().data
     }
 
+    /// optimizer가 파라미터 값을 갱신할 때 사용한다.
     fn set_data(&self, data: f64) {
         self.0.borrow_mut().data = data;
     }
 
+    /// 현재까지 누적된 gradient를 읽는다.
     fn grad(&self) -> f64 {
         self.0.borrow().grad
     }
 
+    /// 여러 downstream 경로에서 같은 값으로 gradient가 들어올 수 있으므로 더한다.
     fn add_grad(&self, grad: f64) {
         self.0.borrow_mut().grad += grad;
     }
 
+    /// optimizer step이 끝난 뒤 다음 backward를 위해 gradient를 비운다.
     fn zero_grad(&self) {
         self.0.borrow_mut().grad = 0.0;
     }
 
+    /// 위상 정렬에서 같은 노드를 한 번만 방문하기 위한 포인터 기반 id다.
     fn id(&self) -> usize {
         Rc::as_ptr(&self.0) as usize
     }
 
+    /// 거듭제곱 연산과 미분값 `power * x^(power - 1)`을 그래프에 기록한다.
     fn powf(self, power: f64) -> Self {
         let data = self.data();
         Self::with_children(
@@ -87,24 +127,30 @@ impl Value {
         )
     }
 
+    /// cross entropy에서 `-log(prob)`를 만들기 위한 자연로그 연산이다.
     fn log(self) -> Self {
         let data = self.data();
         Self::with_children(data.ln(), vec![self], vec![1.0 / data])
     }
 
+    /// softmax의 exp 단계다. 출력값 자체가 local derivative다.
     fn exp(self) -> Self {
         let data = self.data().exp();
         Self::with_children(data, vec![self], vec![data])
     }
 
+    /// MLP non-linearity다. 원본 GPT 계열은 GELU를 쓰지만 여기서는 직접 구현이 쉬운 ReLU를 쓴다.
     fn relu(self) -> Self {
         let data = self.data();
         Self::with_children(data.max(0.0), vec![self], vec![f64::from(data > 0.0)])
     }
 
+    /// 현재 값을 loss로 보고 그래프를 역방향으로 순회해 모든 leaf gradient를 채운다.
     fn backward(&self) {
+        /// DFS로 부모를 먼저 넣는 위상 정렬을 만든다.
         fn build_topo(value: &Value, visited: &mut HashSet<usize>, topo: &mut Vec<Value>) {
             if visited.insert(value.id()) {
+                // 부모 목록은 RefCell borrow를 짧게 끝내기 위해 clone해서 순회한다.
                 let children = value.0.borrow().children.clone();
                 for child in children {
                     build_topo(&child, visited, topo);
@@ -117,12 +163,15 @@ impl Value {
         let mut visited = HashSet::new();
         build_topo(self, &mut visited, &mut topo);
 
+        // loss 자신의 gradient는 d(loss)/d(loss)이므로 1에서 시작한다.
         self.0.borrow_mut().grad = 1.0;
         for value in topo.into_iter().rev() {
+            // borrow 중첩을 피하려고 필요한 값들을 먼저 꺼낸 뒤 부모 gradient를 갱신한다.
             let (children, local_grads, grad) = {
                 let node = value.0.borrow();
                 (node.children.clone(), node.local_grads.clone(), node.grad)
             };
+            // chain rule: downstream gradient * local derivative를 부모에 누적한다.
             for (child, local_grad) in children.into_iter().zip(local_grads) {
                 child.add_grad(local_grad * grad);
             }
@@ -131,8 +180,10 @@ impl Value {
 }
 
 impl Add for Value {
+    // Rust 연산자 trait의 결과 타입도 autograd 노드다.
     type Output = Value;
 
+    /// `a + b`의 local derivative는 양쪽 모두 1이다.
     fn add(self, other: Value) -> Value {
         Value::with_children(
             self.data() + other.data(),
@@ -143,24 +194,30 @@ impl Add for Value {
 }
 
 impl Add<f64> for Value {
+    // scalar 상수를 포함해도 결과는 autograd 노드다.
     type Output = Value;
 
+    /// scalar 상수를 `Value`로 승격해 같은 autograd 경로를 탄다.
     fn add(self, other: f64) -> Value {
         self + Value::new(other)
     }
 }
 
 impl Add<Value> for f64 {
+    // 왼쪽 scalar 상수도 `Value` 결과로 승격된다.
     type Output = Value;
 
+    /// 왼쪽이 상수인 덧셈도 `Value + Value` 구현으로 모은다.
     fn add(self, other: Value) -> Value {
         Value::new(self) + other
     }
 }
 
 impl Mul for Value {
+    // 곱셈 결과도 그래프에 남는 `Value`다.
     type Output = Value;
 
+    /// `a * b`의 local derivative는 각각 `b`, `a`다.
     fn mul(self, other: Value) -> Value {
         let self_data = self.data();
         let other_data = other.data();
@@ -173,102 +230,131 @@ impl Mul for Value {
 }
 
 impl Mul<f64> for Value {
+    // scalar 곱셈 결과도 그래프에 남는 `Value`다.
     type Output = Value;
 
+    /// scalar 곱도 그래프에 남도록 상수를 `Value`로 감싼다.
     fn mul(self, other: f64) -> Value {
         self * Value::new(other)
     }
 }
 
 impl Mul<Value> for f64 {
+    // 왼쪽 scalar 상수 곱셈도 `Value` 결과를 만든다.
     type Output = Value;
 
+    /// 왼쪽이 상수인 곱셈을 일반 곱셈으로 정규화한다.
     fn mul(self, other: Value) -> Value {
         Value::new(self) * other
     }
 }
 
 impl Neg for Value {
+    // 부호 반전 결과도 그래프에 남는 `Value`다.
     type Output = Value;
 
+    /// 부호 반전은 `-1`을 곱하는 연산으로 표현한다.
     fn neg(self) -> Value {
         self * -1.0
     }
 }
 
 impl Sub for Value {
+    // 뺄셈 결과도 그래프에 남는 `Value`다.
     type Output = Value;
 
+    /// 뺄셈은 덧셈과 부호 반전을 재사용한다.
     fn sub(self, other: Value) -> Value {
         self + (-other)
     }
 }
 
 impl Sub<f64> for Value {
+    // scalar 뺄셈 결과도 그래프에 남는 `Value`다.
     type Output = Value;
 
+    /// 오른쪽 scalar 상수를 `Value`로 승격한다.
     fn sub(self, other: f64) -> Value {
         self - Value::new(other)
     }
 }
 
 impl Sub<Value> for f64 {
+    // 왼쪽 scalar 상수 뺄셈도 `Value` 결과를 만든다.
     type Output = Value;
 
+    /// 왼쪽 scalar 상수를 `Value`로 승격한다.
     fn sub(self, other: Value) -> Value {
         Value::new(self) - other
     }
 }
 
 impl Div for Value {
+    // 나눗셈 결과도 그래프에 남는 `Value`다.
     type Output = Value;
 
+    /// 나눗셈은 `a * b^-1`로 표현해 `powf`의 미분을 재사용한다.
     fn div(self, other: Value) -> Value {
         self * other.powf(-1.0)
     }
 }
 
 impl Div<f64> for Value {
+    // scalar 나눗셈 결과도 그래프에 남는 `Value`다.
     type Output = Value;
 
+    /// 오른쪽 scalar 상수를 `Value`로 승격한다.
     fn div(self, other: f64) -> Value {
         self / Value::new(other)
     }
 }
 
 impl Div<Value> for f64 {
+    // 왼쪽 scalar 상수 나눗셈도 `Value` 결과를 만든다.
     type Output = Value;
 
+    /// 왼쪽 scalar 상수를 `Value`로 승격한다.
     fn div(self, other: Value) -> Value {
         Value::new(self) / other
     }
 }
 
+/// Karpathy makemore의 문자 vocabulary와 special token 처리를 단순화한 tokenizer다.
 struct Tokenizer {
+    // corpus에 등장한 실제 문자 목록이다. 정렬해서 token id가 재현 가능하게 만든다.
     chars: Vec<char>,
+    // 문서의 시작과 끝을 모두 표시하는 sentinel token id다.
     bos: usize,
 }
 
 impl Tokenizer {
+    /// 모든 문서에서 문자 집합을 모아 deterministic vocabulary를 만든다.
     fn new(docs: &[String]) -> Self {
+        // 문자 단위 language model이므로 byte가 아니라 char 기준으로 vocabulary를 만든다.
         let mut chars: Vec<char> = docs.iter().flat_map(|doc| doc.chars()).collect();
         chars.sort_unstable();
         chars.dedup();
+        // 실제 문자 다음 id를 BOS/EOS 겸용 sentinel로 예약한다.
         let bos = chars.len();
         Self { chars, bos }
     }
 
+    /// BOS/EOS 겸용 sentinel token id를 반환한다.
     fn bos(&self) -> usize {
         self.bos
     }
 
+    /// 실제 문자 수에 sentinel 하나를 더한 vocabulary 크기다.
     fn vocab_size(&self) -> usize {
         self.chars.len() + 1
     }
 
+    /// 한 문서를 `[BOS, 문자들..., BOS]` token sequence로 바꾼다.
     fn encode_doc(&self, doc: &str) -> Vec<usize> {
+        // 양끝 sentinel까지 고려해 미리 capacity를 잡는다.
         let mut tokens = Vec::with_capacity(doc.chars().count() + 2);
         tokens.push(self.bos);
+        // 학습 corpus에서 만든 vocabulary 밖의 문자는 모델 차원과 맞지 않으므로 즉시 실패한다.
         tokens.extend(doc.chars().map(|ch| {
             self.chars
                 .iter()
@@ -279,46 +365,67 @@ impl Tokenizer {
         tokens
     }
 
+    /// 생성된 token sequence를 사람이 읽는 문자열로 되돌린다.
     fn decode(&self, tokens: &[usize]) -> String {
         tokens.iter().map(|token| self.char_at(*token)).collect()
     }
 
+    /// sentinel이 아닌 token id를 실제 문자로 변환한다.
     fn char_at(&self, token: usize) -> char {
         self.chars[token]
     }
 }
 
+/// nanoGPT의 `GPT`/`Transformer` 구조를 작은 스칼라 autograd 버전으로 옮긴 모델이다.
 struct Model {
+    // token embedding: 원본의 `wte`, shape = vocab_size x N_EMBD.
     wte: Matrix,
+    // position embedding: 원본의 `wpe`, shape = BLOCK_SIZE x N_EMBD.
     wpe: Matrix,
+    // Transformer block 목록이다. 여기서는 최소 실험을 위해 1 layer만 쓴다.
     layers: Vec<Layer>,
+    // hidden state를 vocab logits로 투영하는 language model head다.
     lm_head: Matrix,
 }
 
+/// nanoGPT Block의 attention projection과 MLP projection weight를 담는다.
 struct Layer {
+    // query projection weight, shape = N_EMBD x N_EMBD.
     attn_wq: Matrix,
+    // key projection weight, shape = N_EMBD x N_EMBD.
     attn_wk: Matrix,
+    // value projection weight, shape = N_EMBD x N_EMBD.
     attn_wv: Matrix,
+    // 여러 head 출력을 다시 hidden width로 섞는 output projection이다.
     attn_wo: Matrix,
+    // MLP 첫 projection: N_EMBD -> 4 * N_EMBD.
     mlp_fc1: Matrix,
+    // MLP 둘째 projection: 4 * N_EMBD -> N_EMBD.
     mlp_fc2: Matrix,
 }
 
 impl Model {
+    /// 모든 weight matrix를 정규분포로 초기화한다.
     fn new(vocab_size: usize, rng: &mut impl Rng) -> Self {
         Self {
+            // token/position embedding은 nanoGPT의 `wte`/`wpe`와 같은 역할이다.
             wte: matrix(vocab_size, N_EMBD, 0.08, rng),
             wpe: matrix(BLOCK_SIZE, N_EMBD, 0.08, rng),
+            // 각 transformer layer는 attention과 MLP weight를 가진다.
             layers: (0..N_LAYER).map(|_| Layer::new(rng)).collect(),
+            // 이 구현은 weight tying 없이 별도 lm_head를 둔다.
             lm_head: matrix(vocab_size, N_EMBD, 0.08, rng),
         }
     }
 
+    /// optimizer가 갱신할 모든 `Value` 파라미터를 평탄하게 모은다.
     fn params(&self) -> Vec<Value> {
         let mut params = Vec::new();
+        // embedding과 head도 학습 대상이므로 빠짐없이 추가한다.
         extend_params(&mut params, &self.wte);
         extend_params(&mut params, &self.wpe);
         for layer in &self.layers {
+            // attention projection 4개와 MLP projection 2개가 한 block의 학습 파라미터다.
             extend_params(&mut params, &layer.attn_wq);
             extend_params(&mut params, &layer.attn_wk);
             extend_params(&mut params, &layer.attn_wv);
@@ -330,6 +437,7 @@ impl Model {
         params
     }
 
+    /// 한 token 위치를 causal GPT 방식으로 forward해서 다음 token logits를 만든다.
     fn gpt(
         &self,
         token_id: usize,
@@ -337,6 +445,7 @@ impl Model {
         keys: &mut KvCache,
         values: &mut KvCache,
     ) -> Vec<Value> {
+        // 원본 GPT처럼 token embedding과 position embedding을 더해 hidden state를 만든다.
         let tok_emb = &self.wte[token_id];
         let pos_emb = &self.wpe[pos_id];
         let mut x: Vec<Value> = tok_emb
@@ -344,19 +453,24 @@ impl Model {
             .zip(pos_emb)
             .map(|(token, pos)| token.clone() + pos.clone())
             .collect();
+        // 작은 스칼라 모델에서는 LayerNorm 대신 RMSNorm으로 scale만 맞춘다.
         x = rmsnorm(&x);
 
         for (layer_index, layer) in self.layers.iter().enumerate() {
+            // attention sublayer의 residual 연결을 위해 입력을 보존한다.
             let x_residual = x.clone();
             x = rmsnorm(&x);
+            // nanoGPT의 `c_attn`을 세 개의 독립 projection으로 풀어 쓴 형태다.
             let q = linear(&x, &layer.attn_wq);
             let k = linear(&x, &layer.attn_wk);
             let v = linear(&x, &layer.attn_wv);
+            // 한 token씩 forward하므로 과거 key/value를 cache에 누적하면 causal mask가 자연스럽게 된다.
             keys[layer_index].push(k.clone());
             values[layer_index].push(v.clone());
 
             let mut x_attn = Vec::with_capacity(N_EMBD);
             for head in 0..N_HEAD {
+                // hidden vector를 head별 slice로 나누어 scaled dot-product attention을 계산한다.
                 let start = head * HEAD_DIM;
                 let q_head = &q[start..start + HEAD_DIM];
                 let key_heads: Vec<&[Value]> = keys[layer_index]
@@ -368,12 +482,14 @@ impl Model {
                     .map(|value| &value[start..start + HEAD_DIM])
                     .collect();
 
+                // attention score = q dot k / sqrt(head_dim). cache 길이만큼만 보므로 미래 token은 없다.
                 let attn_logits: Vec<Value> = key_heads
                     .iter()
                     .map(|key_head| dot(q_head, key_head) / (HEAD_DIM as f64).sqrt())
                     .collect();
                 let attn_weights = softmax(&attn_logits);
                 for dim in 0..HEAD_DIM {
+                    // 각 head 차원별로 attention weight를 value vector에 곱해 weighted sum을 만든다.
                     let head_out = value_heads
                         .iter()
                         .enumerate()
@@ -385,15 +501,18 @@ impl Model {
                 }
             }
 
+            // head들을 이어 붙인 뒤 output projection을 통과시키고 residual을 더한다.
             x = linear(&x_attn, &layer.attn_wo)
                 .into_iter()
                 .zip(x_residual)
                 .map(|(a, b)| a + b)
                 .collect();
 
+            // GPT block의 두 번째 sublayer: norm -> MLP -> residual.
             let x_residual = x.clone();
             x = rmsnorm(&x);
             x = linear(&x, &layer.mlp_fc1);
+            // 원본은 GELU 계열을 쓰지만 여기서는 스칼라 구현이 단순한 ReLU를 사용한다.
             x = x.into_iter().map(Value::relu).collect();
             x = linear(&x, &layer.mlp_fc2)
                 .into_iter()
@@ -402,31 +521,41 @@ impl Model {
                 .collect();
         }
 
+        // 최종 hidden state를 vocabulary logits로 투영한다.
         linear(&x, &self.lm_head)
     }
 }
 
 impl Layer {
+    /// 한 transformer block의 attention/MLP weight를 초기화한다.
     fn new(rng: &mut impl Rng) -> Self {
         Self {
+            // attention은 q/k/v/out projection을 모두 명시적으로 가진다.
             attn_wq: matrix(N_EMBD, N_EMBD, 0.08, rng),
             attn_wk: matrix(N_EMBD, N_EMBD, 0.08, rng),
             attn_wv: matrix(N_EMBD, N_EMBD, 0.08, rng),
             attn_wo: matrix(N_EMBD, N_EMBD, 0.08, rng),
+            // MLP는 GPT 계열의 4배 확장 후 다시 hidden width로 축소하는 구조다.
             mlp_fc1: matrix(4 * N_EMBD, N_EMBD, 0.08, rng),
             mlp_fc2: matrix(N_EMBD, 4 * N_EMBD, 0.08, rng),
         }
     }
 }
 
+/// PyTorch Adam 대신 스칼라 `Value` 파라미터 위에서 직접 구현한 Adam optimizer다.
 struct Adam {
+    // optimizer가 직접 갱신할 모든 모델 파라미터다.
     params: Vec<Value>,
+    // 1차 moment, 즉 gradient의 지수 이동 평균이다.
     m: Vec<f64>,
+    // 2차 moment, 즉 gradient 제곱의 지수 이동 평균이다.
     v: Vec<f64>,
+    // bias correction에 쓰는 1부터 시작하는 step 번호다.
     step: usize,
 }
 
 impl Adam {
+    /// 파라미터 개수에 맞춰 moment buffer를 0으로 준비한다.
     fn new(params: Vec<Value>) -> Self {
         Self {
             m: vec![0.0; params.len()],
@@ -436,35 +565,46 @@ impl Adam {
         }
     }
 
+    /// Adam update를 한 번 수행하고 각 파라미터 gradient를 비운다.
     fn update(&mut self, lr_t: f64) {
         self.step += 1;
         for (index, param) in self.params.iter().enumerate() {
+            // 현재 backward pass에서 누적된 gradient를 읽는다.
             let grad = param.grad();
+            // Adam의 m, v 지수 이동 평균을 갱신한다.
             self.m[index] = BETA1 * self.m[index] + (1.0 - BETA1) * grad;
             self.v[index] = BETA2 * self.v[index] + (1.0 - BETA2) * grad * grad;
+            // 초기 step에서 moment가 0 쪽으로 치우치는 문제를 보정한다.
             let m_hat = self.m[index] / (1.0 - BETA1.powi(self.step as i32));
             let v_hat = self.v[index] / (1.0 - BETA2.powi(self.step as i32));
+            // 파라미터를 내려가는 방향으로 갱신하고 다음 step을 위해 gradient를 초기화한다.
             param.set_data(param.data() - lr_t * m_hat / (v_hat.sqrt() + EPS_ADAM));
             param.zero_grad();
         }
     }
 }
 
+/// 데이터 준비, 학습, 샘플 생성을 연결하는 CLI entrypoint다.
 fn main() -> Result<(), Box<dyn Error>> {
+    // 원본 실험처럼 같은 seed에서 데이터 shuffle, 초기화, sampling이 재현되게 한다.
     let mut rng = StdRng::seed_from_u64(RNG_SEED);
     let mut docs = load_docs(INPUT_PATH)?;
     docs.shuffle(&mut rng);
     println!("문서 수: {}", docs.len());
 
+    // corpus 문자 집합으로 tokenizer와 모델 vocabulary 크기를 결정한다.
     let tokenizer = Tokenizer::new(&docs);
     println!("어휘 크기: {}", tokenizer.vocab_size());
 
+    // 작은 GPT 모델을 만들고 평탄화된 파라미터 수를 출력한다.
     let model = Model::new(tokenizer.vocab_size(), &mut rng);
     let params = model.params();
     println!("파라미터 수: {}", params.len());
 
+    // 각 문서를 순회하며 next-character prediction loss를 줄인다.
     train(&model, &tokenizer, &docs, NUM_STEPS, true);
 
+    // 학습된 분포에서 BOS부터 autoregressive하게 새 이름을 생성한다.
     println!("\n--- 추론: 새로 생성한 이름 ---");
     for (sample_index, sample) in
         generate_samples(&model, &tokenizer, &mut rng, NUM_SAMPLES, TEMPERATURE)
@@ -477,26 +617,33 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// 학습 문서를 로드한다. 없으면 Karpathy makemore names 데이터셋을 내려받아 cache한다.
 fn load_docs(path: impl AsRef<Path>) -> Result<Vec<String>, Box<dyn Error>> {
     let path = path.as_ref();
     if !path.exists() {
+        // URL은 고정값이라 사용자 입력이 네트워크 목적지를 바꾸지 않는다.
         println!("입력 파일이 없어 데이터셋을 다운로드합니다: {NAMES_URL}");
         let text = reqwest::blocking::get(NAMES_URL)?
             .error_for_status()?
             .text()?;
+        // 다운로드한 공개 corpus를 다음 실행에서 재사용하도록 로컬 파일로 저장한다.
         fs::write(path, text)?;
     }
+    // 로컬 파일을 읽은 뒤 빈 줄과 앞뒤 공백을 제거해 문서 목록으로 바꾼다.
     Ok(parse_docs(&fs::read_to_string(path)?))
 }
 
+/// 한 줄에 하나의 학습 문서가 들어 있는 makemore식 텍스트를 정리한다.
 fn parse_docs(text: &str) -> Vec<String> {
     text.lines()
+        // 사람이 만든 corpus에는 앞뒤 공백이나 빈 줄이 있을 수 있으므로 제거한다.
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(ToOwned::to_owned)
         .collect()
 }
 
+/// 문서들을 반복적으로 돌며 loss backward와 Adam update를 수행한다.
 fn train(
     model: &Model,
     tokenizer: &Tokenizer,
@@ -504,18 +651,23 @@ fn train(
     steps: usize,
     print_progress: bool,
 ) -> f64 {
+    // 모델에서 현재 파라미터 handle을 모아 optimizer state를 만든다.
     let mut adam = Adam::new(model.params());
     let mut last_loss = 0.0;
     for step in 0..steps {
+        // mini-batch 없이 한 step에 문서 하나를 사용한다. step 번호로 순환한다.
         let tokens = tokenizer.encode_doc(&docs[step % docs.len()]);
         let loss = document_loss(model, &tokens);
         last_loss = loss.data();
+        // scalar autograd 그래프를 따라 모든 파라미터 gradient를 채운다.
         loss.backward();
 
+        // 단순한 선형 learning-rate decay를 적용한다.
         let lr_t = LEARNING_RATE * (1.0 - step as f64 / steps as f64);
         adam.update(lr_t);
 
         if print_progress {
+            // 긴 로그 대신 한 줄을 갱신해 작은 CLI 학습 상태만 보여준다.
             print!(
                 "\r학습 단계 {:4} / {:4} | 손실 {:.4}",
                 step + 1,
@@ -528,22 +680,29 @@ fn train(
     last_loss
 }
 
+/// 한 문서에서 next-token negative log likelihood 평균을 계산한다.
 fn document_loss(model: &Model, tokens: &[usize]) -> Value {
+    // block size를 넘는 뒷부분은 이 작은 실험에서 잘라낸다.
     let n = BLOCK_SIZE.min(tokens.len() - 1);
+    // 문서 안에서는 position이 증가할수록 과거 key/value가 누적된다.
     let mut keys = empty_kv_cache();
     let mut values = empty_kv_cache();
     let losses: Vec<Value> = (0..n)
         .map(|pos_id| {
+            // 현재 token으로 다음 token을 예측하는 Karpathy식 language modeling objective다.
             let token_id = tokens[pos_id];
             let target_id = tokens[pos_id + 1];
             let logits = model.gpt(token_id, pos_id, &mut keys, &mut values);
             let probs = softmax(&logits);
+            // cross entropy에서 정답 token 확률의 negative log를 취한다.
             -probs[target_id].clone().log()
         })
         .collect();
+    // 문서 길이에 따라 loss scale이 달라지지 않도록 평균을 낸다.
     sum_values(&losses) / n as f64
 }
 
+/// 학습된 모델에서 BOS부터 autoregressive하게 문자열 샘플을 만든다.
 fn generate_samples(
     model: &Model,
     tokenizer: &Tokenizer,
@@ -553,12 +712,15 @@ fn generate_samples(
 ) -> Vec<String> {
     (0..count)
         .map(|_| {
+            // 샘플 하나마다 빈 KV cache와 BOS token에서 시작한다.
             let mut keys = empty_kv_cache();
             let mut values = empty_kv_cache();
             let mut token_id = tokenizer.bos();
             let mut sample = Vec::new();
             for pos_id in 0..BLOCK_SIZE {
+                // 현재까지 생성한 prefix만 보고 다음 token 분포를 만든다.
                 let logits = model.gpt(token_id, pos_id, &mut keys, &mut values);
+                // temperature가 낮을수록 큰 logit에 확률이 더 몰린다.
                 let scaled: Vec<Value> = logits
                     .into_iter()
                     .map(|logit| logit / temperature)
@@ -566,8 +728,10 @@ fn generate_samples(
                 let probs = softmax(&scaled);
                 token_id = sample_from_probs(&probs, rng);
                 if token_id == tokenizer.bos() {
+                    // BOS를 EOS로도 쓰므로 다시 나오면 샘플을 종료한다.
                     break;
                 }
+                // sentinel이 아닌 문자 token만 최종 문자열에 넣는다.
                 sample.push(token_id);
             }
             tokenizer.decode(&sample)
@@ -575,55 +739,73 @@ fn generate_samples(
         .collect()
 }
 
+/// 각 layer가 아직 아무 token도 보지 않은 상태의 key/value cache를 만든다.
 fn empty_kv_cache() -> KvCache {
     vec![Vec::new(); N_LAYER]
 }
 
+/// 정규분포 난수로 weight matrix를 초기화한다.
 fn matrix(nout: usize, nin: usize, std: f64, rng: &mut impl Rng) -> Matrix {
+    // 원본 구현의 normal init에 해당하며, 핵심 LLM 로직이 아닌 난수 분포는 crate를 쓴다.
     let normal = Normal::new(0.0, std).expect("정규분포 표준편차는 양수여야 합니다");
     (0..nout)
+        // row 하나가 한 출력 뉴런/채널의 weight vector다.
         .map(|_| (0..nin).map(|_| Value::new(normal.sample(rng))).collect())
         .collect()
 }
 
+/// optimizer가 다룰 수 있도록 matrix 안의 `Value` handle을 평탄화해 덧붙인다.
 fn extend_params(params: &mut Vec<Value>, matrix: &Matrix) {
     params.extend(matrix.iter().flat_map(|row| row.iter().cloned()));
 }
 
+/// row-major weight matrix와 입력 vector의 선형 변환 `w @ x`를 계산한다.
 fn linear(x: &[Value], w: &Matrix) -> Vec<Value> {
+    // bias 없는 Linear layer이며 원본 nanoGPT의 projection weight에 대응한다.
     w.iter().map(|row| dot(row, x)).collect()
 }
 
+/// 두 `Value` vector의 dot product를 autograd 그래프 위에서 계산한다.
 fn dot(a: &[Value], b: &[Value]) -> Value {
     a.iter()
         .zip(b)
+        // 각 곱셈이 local gradient를 가진 노드로 기록된다.
         .map(|(ai, bi)| ai.clone() * bi.clone())
         .fold(Value::new(0.0), |acc, value| acc + value)
 }
 
+/// logits를 확률 분포로 바꾸는 안정화된 softmax다.
 fn softmax(logits: &[Value]) -> Vec<Value> {
+    // overflow를 줄이기 위해 가장 큰 logit을 빼는 표준 trick을 쓴다.
     let max_val = logits
         .iter()
         .map(Value::data)
         .fold(f64::NEG_INFINITY, f64::max);
     let exps: Vec<Value> = logits
         .iter()
+        // max를 빼도 softmax 결과는 같고 exp 값만 안정화된다.
         .map(|logit| (logit.clone() - max_val).exp())
         .collect();
     let total = sum_values(&exps);
+    // exp 값을 전체 합으로 나누어 확률 합이 1이 되게 한다.
     exps.into_iter().map(|exp| exp / total.clone()).collect()
 }
 
+/// LayerNorm을 단순화한 RMSNorm이다. 평균 제거 없이 root-mean-square scale만 맞춘다.
 fn rmsnorm(x: &[Value]) -> Vec<Value> {
+    // mean square를 scalar autograd 그래프 위에서 계산한다.
     let ms = x
         .iter()
         .map(|xi| xi.clone() * xi.clone())
         .fold(Value::new(0.0), |acc, value| acc + value)
         / x.len() as f64;
+    // 작은 epsilon을 더해 0 벡터에서도 분모가 안전하게 유지되도록 한다.
     let scale = (ms + 1e-5).powf(-0.5);
+    // 모든 hidden 차원에 같은 scale을 곱한다.
     x.iter().map(|xi| xi.clone() * scale.clone()).collect()
 }
 
+/// 여러 `Value`를 하나의 scalar 합으로 접는다.
 fn sum_values(values: &[Value]) -> Value {
     values
         .iter()
@@ -631,13 +813,17 @@ fn sum_values(values: &[Value]) -> Value {
         .fold(Value::new(0.0), |acc, value| acc + value)
 }
 
+/// 확률 vector에서 하나의 token id를 뽑는 누적분포 sampling helper다.
 fn sample_from_probs(probs: &[Value], rng: &mut impl Rng) -> usize {
+    // 수치 오차로 음수가 된 확률은 sampling weight에서 0으로 clamp한다.
     let weights: Vec<f64> = probs.iter().map(|prob| prob.data().max(0.0)).collect();
     let total: f64 = weights.iter().sum();
     if total <= 0.0 {
+        // 비정상 분포에서도 panic 대신 deterministic fallback을 쓴다.
         return 0;
     }
 
+    // [0,total)에서 표를 하나 뽑고 앞에서부터 weight를 빼며 해당 bucket을 찾는다.
     let mut ticket = rng.random_range(0.0..total);
     for (index, weight) in weights.iter().enumerate() {
         if ticket <= *weight {
@@ -645,6 +831,7 @@ fn sample_from_probs(probs: &[Value], rng: &mut impl Rng) -> usize {
         }
         ticket -= weight;
     }
+    // 부동소수점 경계 오차로 루프에서 못 잡은 경우 마지막 token으로 닫는다.
     weights.len() - 1
 }
 
@@ -653,11 +840,14 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// 테스트가 빠르게 끝나도록 아주 작은 이름 corpus를 만든다.
     fn tiny_docs() -> Vec<String> {
         vec!["ab".to_string(), "ba".to_string(), "aa".to_string()]
     }
 
+    /// shape와 학습 경로를 반복 검증하기 위한 tiny tokenizer/model fixture다.
     fn tiny_tokenizer_and_model() -> (Tokenizer, Model, StdRng) {
+        // fixture도 실제 생성 경로를 타게 해서 production 초기화와 테스트가 갈라지지 않게 한다.
         let tokenizer = Tokenizer::new(&tiny_docs());
         let mut rng = StdRng::seed_from_u64(RNG_SEED);
         let model = Model::new(tokenizer.vocab_size(), &mut rng);
@@ -665,6 +855,7 @@ mod tests {
     }
 
     #[test]
+    /// 공유된 `Value` 노드에서 gradient가 덮어써지지 않고 누적되는지 검증한다.
     fn backward_accumulates_gradients_through_shared_value() {
         // 같은 값 `x`가 그래프에서 여러 번 쓰일 때 각 경로의 미분이 모두 더해져야 한다.
         let x = Value::new(3.0);
@@ -676,6 +867,7 @@ mod tests {
     }
 
     #[test]
+    /// 기본 scalar 연산들의 local gradient가 backward 경로에 연결되는지 검증한다.
     fn scalar_ops_propagate_expected_local_gradients() {
         // log, exp, relu, 나눗셈을 조합해도 스칼라 autograd가 유한한 gradient를 만든다.
         let x = Value::new(2.0);
@@ -689,6 +881,7 @@ mod tests {
     }
 
     #[test]
+    /// softmax forward 결과가 확률 분포로 정규화되는지 검증한다.
     fn softmax_outputs_sum_to_one() {
         // softmax는 어떤 logits가 들어와도 확률 합을 1로 정규화해야 한다.
         let logits = vec![Value::new(1.0), Value::new(2.0), Value::new(3.0)];
@@ -699,6 +892,7 @@ mod tests {
     }
 
     #[test]
+    /// cross entropy 형태 손실에서 logits까지 gradient가 돌아오는지 검증한다.
     fn softmax_backward_reaches_logits() {
         // cross entropy 형태의 손실에서 softmax 입력 logits까지 gradient가 흘러야 학습이 가능하다.
         let logits = vec![Value::new(0.2), Value::new(-0.1), Value::new(0.5)];
@@ -712,6 +906,7 @@ mod tests {
     }
 
     #[test]
+    /// RMSNorm이 hidden vector의 scale을 안정화하는지 검증한다.
     fn rmsnorm_keeps_vector_scale_near_one() {
         // RMSNorm은 벡터의 root-mean-square 크기를 거의 1로 맞춘다.
         let x = vec![Value::new(3.0), Value::new(4.0)];
@@ -722,6 +917,7 @@ mod tests {
     }
 
     #[test]
+    /// `linear` helper가 row별 dot product를 계산하는지 검증한다.
     fn linear_computes_matrix_vector_product() {
         // linear는 각 row와 입력 벡터의 dot product를 반환해야 한다.
         let x = vec![Value::new(2.0), Value::new(3.0)];
@@ -738,6 +934,7 @@ mod tests {
     }
 
     #[test]
+    /// tokenizer가 makemore식 문자 token과 양끝 sentinel을 유지하는지 검증한다.
     fn tokenizer_wraps_documents_with_bos_and_decodes_characters() {
         // 문서는 Python 원본처럼 BOS 토큰으로 시작하고 BOS 토큰으로 끝나야 한다.
         let docs = vec!["ab".to_string(), "ba".to_string()];
@@ -749,6 +946,7 @@ mod tests {
     }
 
     #[test]
+    /// corpus parser가 사람이 만든 텍스트 파일의 공백/빈 줄을 제거하는지 검증한다.
     fn parse_docs_trims_and_drops_empty_lines() {
         // 입력 파일 파서는 빈 줄을 학습 문서로 취급하지 않아야 한다.
         let docs = parse_docs("  anna\n\nbob  \n   \n");
@@ -757,12 +955,14 @@ mod tests {
     }
 
     #[test]
+    /// `input.txt`가 이미 있으면 네트워크를 타지 않는 cache 경로를 검증한다.
     fn load_docs_reads_existing_file_without_downloading() {
         // 이미 input 파일이 있으면 네트워크 대신 로컬 파일만 읽는다.
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("시계는 UNIX epoch 이후여야 합니다")
             .as_nanos();
+        // 테스트끼리 충돌하지 않게 timestamp 기반 임시 디렉터리를 쓴다.
         let dir = std::env::temp_dir().join(format!("microgpt-rs-test-{stamp}"));
         fs::create_dir_all(&dir).expect("테스트 임시 디렉터리를 만들 수 있어야 합니다");
         let path = dir.join("input.txt");
@@ -775,6 +975,7 @@ mod tests {
     }
 
     #[test]
+    /// 모델 파라미터 수가 embedding, attention, MLP, head shape 계산과 맞는지 검증한다.
     fn model_has_expected_parameter_count() {
         // Python 원본과 같은 차원에서 파라미터 수가 구조 계산과 일치해야 한다.
         let (tokenizer, model, _) = tiny_tokenizer_and_model();
@@ -788,6 +989,7 @@ mod tests {
     }
 
     #[test]
+    /// 한 token forward가 logits와 KV cache shape를 올바르게 만드는지 검증한다.
     fn gpt_returns_one_logit_per_token_and_extends_cache() {
         // 한 토큰 forward는 vocab 크기만큼 logits를 만들고 layer별 KV cache를 한 칸 늘린다.
         let (tokenizer, model, _) = tiny_tokenizer_and_model();
@@ -804,6 +1006,7 @@ mod tests {
     }
 
     #[test]
+    /// 문서 loss가 finite이고 모델 파라미터까지 gradient를 전파하는지 검증한다.
     fn document_loss_is_finite_and_backpropagates_to_parameters() {
         // 문서 손실은 유한해야 하며 backward 후 최소 하나 이상의 파라미터 gradient가 생겨야 한다.
         let (tokenizer, model, _) = tiny_tokenizer_and_model();
@@ -817,6 +1020,7 @@ mod tests {
     }
 
     #[test]
+    /// Adam update가 파라미터와 gradient buffer를 동시에 갱신하는지 검증한다.
     fn adam_update_changes_parameter_and_clears_gradient() {
         // Adam update는 gradient가 있는 파라미터 값을 바꾸고 다음 step을 위해 gradient를 0으로 지운다.
         let param = Value::new(1.0);
@@ -832,6 +1036,7 @@ mod tests {
     }
 
     #[test]
+    /// 실제 `train` entrypoint 한 step이 loss 계산과 optimizer를 연결하는지 검증한다.
     fn one_training_step_changes_model_loss_path() {
         // 실제 train 경로 한 step이 모델 파라미터를 갱신하고 유한한 loss를 반환하는지 확인한다.
         let docs = tiny_docs();
@@ -845,6 +1050,7 @@ mod tests {
     }
 
     #[test]
+    /// 확률 합이 0인 비정상 분포에서 sampling fallback이 안전한지 검증한다.
     fn sample_from_probs_respects_zero_weight_fallback() {
         // 모든 확률이 0이면 panic 없이 첫 토큰으로 fallback한다.
         let mut rng = StdRng::seed_from_u64(RNG_SEED);
@@ -854,6 +1060,7 @@ mod tests {
     }
 
     #[test]
+    /// 0 weight token이 sampling 결과로 나오지 않는지 검증한다.
     fn sample_from_probs_never_selects_zero_weight_token() {
         // 0 가중치 토큰은 선택되지 않아야 하므로 확률 샘플러가 비활성 토큰을 건너뛰는지 확인한다.
         let mut rng = StdRng::seed_from_u64(RNG_SEED);
@@ -865,6 +1072,7 @@ mod tests {
     }
 
     #[test]
+    /// autoregressive 샘플 생성 루프가 요청한 개수와 block limit을 지키는지 검증한다.
     fn generate_samples_returns_requested_count() {
         // 추론 루프는 요청한 개수만큼 문자열 샘플을 반환해야 한다.
         let (tokenizer, model, mut rng) = tiny_tokenizer_and_model();
